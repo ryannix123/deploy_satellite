@@ -1,5 +1,6 @@
 ---
-# Deploy Red Hat Satellite 6.18 with Lightspeed Advisor
+# Deploy Red Hat Satellite 6.19 with Lightspeed Advisor
+# (version is set by satellite_version in group_vars/satellite/vars.yml)
 # Ryan Nix <ryan.nix@gmail.com>
 #
 # Variables are loaded from group_vars/satellite/vars.yml and vault.yml.
@@ -235,7 +236,7 @@
         - "satellite/iop-advisor-backend-rhel9:{{ satellite_version }}"
         - "satellite/iop-remediations-rhel9:{{ satellite_version }}"
         - "satellite/iop-gateway-rhel9:{{ satellite_version }}"
-        - "amq-streams/kafka-39-rhel9:2.9.1-1"
+        - "{{ iop_kafka_image }}"
 
     - name: Reset any failed IOP systemd units from prior runs
       when: enable_lightspeed_advisor

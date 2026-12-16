@@ -23,6 +23,7 @@ The Z is an aggregation of errata: qualified Critical/Important security advisor
 
 | File | Purpose |
 |---|---|
+| `update_satellite.yml` | Z-stream update playbook — pre-seeds Hammer credentials, verifies registration and registry login, self-upgrades the tooling, runs `update check` before any downtime, backs up, runs `update run`, verifies health and reports the version change |
 | `upgrade_satellite_6.19.yml` | Upgrade playbook — verifies version (N-1), pre-seeds Hammer credentials, backs up, enables the maintenance repo, self-upgrades the tooling, verifies registry login, runs the pre-check and upgrade with the correct whitelist, verifies health |
 
 ## Upgrade Path and Compatibility
@@ -136,11 +137,37 @@ Restore any manual DNS/DHCP edits from backup afterward.
 
 ## Applying Patch Updates (Z-Stream)
 
-Z-stream updates (e.g. 6.19.1 → 6.19.2) use `update`, not `upgrade`:
+Z-stream updates (e.g. 6.19.1 → 6.19.2) use `update`, not `upgrade`. If you run `upgrade run` on the newest version, `satellite-maintain` tells you so:
+
+```
+There are no upgrades available.
+The current version of Satellite is 6.19.
+Consider using the update command.
+```
+
+### With Ansible
+
+Run from the repo root so the inventory and `group_vars` are picked up:
 
 ```bash
-satellite-maintain backup offline /var/backup/satellite
+# Check only: runs the pre-flight check and changes nothing
+ansible-playbook -i inventory.ini upgrade/update_satellite.yml --ask-vault-pass -e check_only=true
+
+# Apply the update (pre-flight check, offline backup, update, health check)
+ansible-playbook -i inventory.ini upgrade/update_satellite.yml --ask-vault-pass
+
+# Disconnected / air-gapped
+ansible-playbook -i inventory.ini upgrade/update_satellite.yml --ask-vault-pass -e satellite_connected=false
+```
+
+The pre-flight check runs **before** the backup, so a failing check stops the play before any downtime. The offline backup stops Satellite services while it runs; pass `-e take_backup=false` only if you have a fresh VM snapshot.
+
+### Manually
+
+```bash
+satellite-maintain self-upgrade
 satellite-maintain update check
+satellite-maintain backup offline /var/backup/satellite
 satellite-maintain update run
 ```
 
@@ -206,6 +233,10 @@ podman ps -a --filter 'name=iop-*'                 # IOP container status
 6. **Upgrade the Server before Capsules** — Capsules are backward-compatible by one version.
 7. **Verify the registry login before whitelisting** the podman-login check.
 8. **Review release notes** and run the Upgrade Helper for your exact version.
+
+## What Comes After 6.19
+
+Satellite 6.20 is the first containerized release and requires a **fresh installation on RHEL 10**. There is no in-place upgrade from 6.19. It is currently a Limited Availability release, with general availability and in-place upgrade guidance planned for 2027. Until then, keep 6.19 patched with `update_satellite.yml`. Check the [6.20 release notes](https://docs.redhat.com/en/documentation/red_hat_satellite/6.20/html/release_notes/assembly_overview) for features not yet available in the containerized release (host provisioning among them) before planning a migration.
 
 ## References
 

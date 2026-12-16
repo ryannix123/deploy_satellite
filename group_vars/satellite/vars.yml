@@ -2,7 +2,9 @@
 # Non-sensitive defaults for Satellite deployment.
 # Sensitive values are pulled from vault.yml automatically.
 
-satellite_version: "6.18"
+# Drives the RHSM repo names and the IOP image tags. 6.19 is the last
+# release that installs on RHEL 9; 6.20 needs a fresh RHEL 10 install.
+satellite_version: "6.19"
 satellite_admin_username: "admin"
 satellite_admin_password: "{{ vault_satellite_admin_password }}"
 
@@ -15,6 +17,12 @@ satellite_fqdn: "satellite.example.com"
 satellite_tuning: "development"
 
 enable_lightspeed_advisor: true
+
+# Kafka image that IOP uses. It is versioned separately from Satellite,
+# so it is not derived from satellite_version. If a new release moves to
+# a different tag, check what the installer pulled with:
+#   podman images | grep kafka
+iop_kafka_image: "amq-streams/kafka-39-rhel9:2.9.1-1"
 
 required_memory_gb: 20
 required_cpu_cores: 4

@@ -151,7 +151,7 @@
     # -- Enable target maintenance repository -----------------
     - name: Enable Satellite {{ target_version }} maintenance repository (connected)
       community.general.rhsm_repository:
-        name: "satellite-maintenance-{{ target_version }}-for-rhel-9-x86_64-rpms"
+        name: "satellite-maintenance-{{ target_version }}-for-rhel-9-{{ ansible_facts['architecture'] }}-rpms"
         state: enabled
       when: satellite_connected | bool
 

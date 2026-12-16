@@ -1,0 +1,210 @@
+---
+# Apply z-stream patch updates to Red Hat Satellite (e.g. 6.19.1 -> 6.19.2)
+#
+# This is the "update" path, not the "upgrade" path. It keeps Satellite on
+# its current minor version and applies the latest bug-fix and security
+# errata through satellite-maintain, which stops services, updates the
+# packages, re-runs the installer and restarts everything in order.
+#
+# Use this when `satellite-maintain upgrade run` says:
+#   "There are no upgrades available ... Consider using the update command."
+#
+# Order of operations: the pre-flight check runs BEFORE the backup, so a
+# failing check stops the play before any downtime. The offline backup
+# stops Satellite services while it runs.
+#
+#   # Connected (default):
+#   ansible-playbook -i inventory.ini upgrade/update_satellite.yml --ask-vault-pass
+#
+#   # Disconnected / air-gapped (updated content already staged locally):
+#   ansible-playbook -i inventory.ini upgrade/update_satellite.yml --ask-vault-pass \
+#     -e satellite_connected=false
+#
+#   # Skip the backup (only if you have a fresh VM snapshot):
+#   ansible-playbook -i inventory.ini upgrade/update_satellite.yml --ask-vault-pass \
+#     -e take_backup=false
+#
+#   # Pre-flight check only, change nothing:
+#   ansible-playbook -i inventory.ini upgrade/update_satellite.yml --ask-vault-pass \
+#     -e check_only=true
+#
+- name: Apply z-stream updates to Red Hat Satellite
+  hosts: satellite
+  become: true
+
+  vars:
+    satellite_connected: true
+    take_backup: true
+    check_only: false
+    backup_dir: "/var/backup/satellite-pre-update"
+    # Disconnected updates skip the CDN-dependent repository checks.
+    disconnected_whitelist: "repositories-validate,repositories-setup"
+
+  pre_tasks:
+    # -- Pre-seed Hammer credentials so the update never prompts --
+    # satellite-maintain configures Hammer CLI on first run and would
+    # otherwise stop and ask for the admin password.
+    - name: Pre-seed satellite-maintain Hammer credentials
+      ansible.builtin.copy:
+        dest: /etc/foreman-maintain/foreman-maintain-hammer.yml
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          ---
+          :foreman:
+            :username: '{{ satellite_admin_username | default("admin") }}'
+            :password: '{{ satellite_admin_password }}'
+      no_log: true
+
+    # -- Record the starting version --------------------------
+    - name: Get current Satellite version  # noqa: command-instead-of-module
+      ansible.builtin.command:
+        cmd: "rpm -q satellite --qf '%{VERSION}'"
+      register: current_version
+      changed_when: false
+
+    - name: Show starting version
+      ansible.builtin.debug:
+        msg: "Satellite is on {{ current_version.stdout }}. Looking for {{ current_version.stdout.split('.')[:2] | join('.') }}.z updates."
+
+    # -- Registration required to reach the CDN (connected) ---
+    - name: Verify subscription status (connected mode)
+      ansible.builtin.command:
+        cmd: subscription-manager identity
+      register: rhsm_identity
+      changed_when: false
+      failed_when: false
+      when: satellite_connected | bool
+
+    - name: Fail early if not registered (connected mode)
+      ansible.builtin.assert:
+        that:
+          - rhsm_identity.rc == 0
+          - "'has been deleted' not in rhsm_identity.stdout"
+        fail_msg: >-
+          System is not properly registered with Red Hat, so it cannot
+          download updates. Run subscription-manager register, then retry.
+      when: satellite_connected | bool
+
+    # -- Registry auth: z-streams can ship new IOP images ------
+    - name: Ensure registry auth for Lightspeed image pulls (connected mode)
+      containers.podman.podman_login:
+        registry: registry.redhat.io
+        username: "{{ rh_registry_user }}"
+        password: "{{ rh_registry_password }}"
+        authfile: /etc/foreman/registry-auth.json
+      when:
+        - satellite_connected | bool
+        - enable_lightspeed_advisor | default(true) | bool
+        - rh_registry_user is defined
+        - rh_registry_user | length > 0
+      no_log: true
+
+    # The container-podman-login check can report a false positive in
+    # proxied networks. Verify the login ourselves and only whitelist the
+    # check when we know auth is good.
+    - name: Verify registry.redhat.io login is valid
+      ansible.builtin.command:
+        cmd: podman login --get-login registry.redhat.io
+      register: registry_login_check
+      changed_when: false
+      failed_when: false
+
+    - name: Determine whether to whitelist the podman-login check
+      ansible.builtin.set_fact:
+        podman_login_verified: "{{ registry_login_check.rc == 0 and registry_login_check.stdout | length > 0 }}"
+
+    - name: Ensure tmux is installed
+      ansible.builtin.package:
+        name: tmux
+        state: present
+
+  tasks:
+    # -- Self-upgrade the maintenance tooling -----------------
+    # Newer z-streams sometimes need a newer satellite-maintain to
+    # apply cleanly. "Nothing to update" is a normal result here.
+    - name: Self-upgrade satellite-maintain
+      ansible.builtin.command:
+        cmd: satellite-maintain self-upgrade
+      register: self_upgrade
+      changed_when: "'Nothing to update' not in self_upgrade.stdout"
+
+    - name: Assemble the update whitelist
+      ansible.builtin.set_fact:
+        update_whitelist: >-
+          {{
+            ((disconnected_whitelist.split(',') if not (satellite_connected | bool) else [])
+             + (['container-podman-login'] if podman_login_verified else []))
+            | join(',')
+          }}
+
+    - name: Show the whitelist that will be applied
+      ansible.builtin.debug:
+        msg: "Update whitelist: {{ update_whitelist if update_whitelist | length > 0 else '(none)' }}"
+
+    # -- Pre-flight check (no downtime) -----------------------
+    - name: Run update pre-flight check
+      ansible.builtin.command:
+        cmd: >-
+          satellite-maintain update check --assumeyes
+          {{ '--whitelist=' ~ update_whitelist if update_whitelist | length > 0 else '' }}
+      register: update_check
+      changed_when: false
+
+    - name: Show pre-flight result
+      ansible.builtin.debug:
+        var: update_check.stdout_lines
+
+    - name: Stop here (check_only=true)
+      ansible.builtin.meta: end_host
+      when: check_only | bool
+
+    # -- Backup -----------------------------------------------
+    - name: Create offline backup before update
+      ansible.builtin.command:
+        cmd: "satellite-maintain backup offline --assumeyes {{ backup_dir }}"
+      register: backup_result
+      changed_when: backup_result.rc == 0
+      when: take_backup | bool
+
+    # -- Apply the update -------------------------------------
+    - name: Run the update
+      ansible.builtin.command:
+        cmd: >-
+          satellite-maintain update run --assumeyes
+          {{ '--whitelist=' ~ update_whitelist if update_whitelist | length > 0 else '' }}
+      register: update_run
+      changed_when: "'Nothing to update' not in update_run.stdout"
+
+  post_tasks:
+    - name: Wait for Satellite services to be healthy
+      ansible.builtin.command:
+        cmd: satellite-maintain service status
+      register: service_status
+      until: service_status.rc == 0
+      retries: 20
+      delay: 30
+      changed_when: false
+
+    - name: Confirm the new version  # noqa: command-instead-of-module
+      ansible.builtin.command:
+        cmd: "rpm -q satellite --qf '%{VERSION}'"
+      register: new_version
+      changed_when: false
+
+    - name: Check whether a reboot is required
+      ansible.builtin.command: dnf needs-restarting -r
+      register: reboot_needed
+      changed_when: false
+      failed_when: false
+
+    - name: Update summary
+      ansible.builtin.debug:
+        msg: >-
+          Satellite update complete.
+          Version: {{ current_version.stdout }} -> {{ new_version.stdout }}
+          {{ '(already on the latest z-stream)' if new_version.stdout == current_version.stdout else '' }}.
+          {{ 'A reboot is recommended (kernel/core libs updated).' if reboot_needed.rc == 1 else 'No reboot required.' }}
+          Capsules: apply the same z-stream with satellite-maintain update run
+          on each Capsule in its own window.
